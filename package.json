@@ -1,0 +1,28 @@
+{
+  "name": "ghost-reader",
+  "productName": "GhostReader",
+  "version": "0.1.0",
+  "description": "命令行直开阅读模式：传入章节网址，透明悬浮窗展示抽取后的纯文字",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check main.js && node --check extract.js && node --check preload-reader.js && node --check reader.js",
+    "test:transparent": "electron smoke-transparent.js"
+  },
+  "keywords": [
+    "electron",
+    "reader",
+    "transparent",
+    "readability",
+    "chromium"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^33.2.0"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.5.0",
+    "jsdom": "^25.0.1"
+  }
+}

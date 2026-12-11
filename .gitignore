@@ -32,3 +32,15 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Node / Electron
+node_modules/
+dist/
+out/
+
+# 跟随探针的编译产物（用 native/*.swift 重新编译）
+native/follow-watch
+
+# macOS
+.DS_Store
+*.log
