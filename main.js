@@ -55,7 +55,6 @@ const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 const FAIL_TIPS = {
   '-2': '连接失败',
   '-7': '连接超时，站点可能挂了或当前网络不通',
-  '-21': '网络已切换，请重试',
   '-32': '服务器返回空响应（可能被反爬拦截或站点异常）',
   '-105': '域名无法解析',
   '-109': '地址不可达',
@@ -63,10 +62,15 @@ const FAIL_TIPS = {
   '-130': '连接被拒绝',
   '-137': '域名解析失败',
   '-20': '响应被站点拦截',
+  '-21': '网络已切换，正在重试',
+  '-106': '网络已断开，恢复后自动重试',
   '-200': '站点证书域名不匹配（换证中），稍后重试',
   '-201': '站点证书已过期，稍后重试',
   '-202': '站点证书校验失败，稍后重试'
 };
+
+// 网络抖动类错误：Wi-Fi/VPN 切换、短暂断连、DNS 临时解析失败，通常几秒内自愈，值得多试几次
+const TRANSIENT_NET_CODES = new Set(['-2', '-7', '-21', '-106', '-109', '-118', '-137']);
 
 const DEFAULT_STYLE = {
   opacity: 1,        // 阅读窗整体不透明度
@@ -257,6 +261,7 @@ function ensureBg() {
   });
   wc.on('did-fail-load', (_e, code, desc) => {
     if (code === -3) return; // ERR_ABORTED，正常跳转/刷新，忽略
+    lastLoadError = { code: String(code), desc, url: wc.getURL() };
     const tip = FAIL_TIPS[String(code)] || desc || ('错误码 ' + code);
     sendStatus('页面打不开：' + tip);
   });
@@ -393,14 +398,16 @@ function prefetchTake(href) {
 async function loadForPrefetch(href) {
   const pw = ensurePrefetch();
   const wc = pw.webContents;
-  // 偶发网络/证书抖动重试一次，避免一次失败就让「下一章」直接不可用
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // 网络/证书抖动退避重试，避免一次失败就让「下一章」直接不可用
+  for (let attempt = 1; attempt <= 3; attempt++) {
     lastLoadError = null;
     try {
       await withTimeout(wc.loadURL(href), 30000, '预加载');
     } catch (e) {
-      if (attempt === 1) {
-        await new Promise((r) => setTimeout(r, 700));
+      const code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
+      if (attempt < 3) {
+        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1000 : 500) * attempt, 2500);
+        await new Promise((r) => setTimeout(r, delay));
         continue;
       }
       return null;
@@ -408,7 +415,7 @@ async function loadForPrefetch(href) {
     await waitSettled(wc, SETTLE_MS);
     const data = await extractWindow(wc, href);
     if (data) return data;
-    if (attempt === 1) await new Promise((r) => setTimeout(r, 500));
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 500));
   }
   return null;
 }
@@ -610,13 +617,16 @@ function normalizeUrl(u) {
   return target;
 }
 
-async function openUrl(url) {
+let openUrlRetryTimer = null;
+
+async function openUrl(url, round = 0) {
   url = normalizeUrl(url);
   if (!url) return;
 
   let lastErr = null;
-  // 首次加载若撞上网络服务/渲染进程崩溃重启，自动重试一次，避免直接判死
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  let code = '';
+  // 网络抖动类错误退避多试几次；帧已被销毁时下一轮 ensureBg 重建后台窗
+  for (let attempt = 1; attempt <= 3; attempt++) {
     const bg = ensureBg();
     const wc = bg.webContents;
     sendStatus(attempt > 1 ? '正在重试打开…' : '正在打开页面…');
@@ -627,13 +637,21 @@ async function openUrl(url) {
       return;
     } catch (e) {
       lastErr = e;
-      // 帧已被销毁（进程崩溃），下一轮 ensureBg 会重建后台窗
-      await new Promise((r) => setTimeout(r, 1200));
+      code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
+      if (attempt < 3) {
+        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1200 : 600) * attempt, 3000);
+        await new Promise((r) => setTimeout(r, delay));
+      }
     }
   }
-  const code = lastErr && lastErr.errorCode;
+  code = code || (lastErr && lastErr.errorCode);
   const tip = FAIL_TIPS[String(code)] || (lastErr && lastErr.message) || '未知错误';
   sendStatus('页面打不开：' + tip);
+  // 断连 / 网络切换通常几秒内自愈，6 秒后再自动补一次（最多补两轮）
+  if (TRANSIENT_NET_CODES.has(String(code)) && round < 2) {
+    if (openUrlRetryTimer) clearTimeout(openUrlRetryTimer);
+    openUrlRetryTimer = setTimeout(() => { openUrlRetryTimer = null; openUrl(url, round + 1); }, 6000);
+  }
 }
 
 /* ---------------- 跟随主窗口（ChatGPT） ---------------- */
