@@ -22,6 +22,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFile, spawn } = require('child_process');
 const { extractArticle, extractToc, bookUrlOf } = require('./extract');
+const profileLib = require('./profile');
 
 // 站点偶尔返回「证书主机名不匹配 / 证书过期」的坏证书（换证窗口期见过），
 // 会让整章直接打不开、目录也抓不到。只对小说站点白名单放行这类证书错误，其余照旧拒绝。
@@ -55,6 +56,8 @@ const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
 const PC_ONLY_BLOCK = /PC端访问受限|请使用移动设备|请在手机(端|上)?访问|仅支持移动端/;
 let mobileHosts = new Set();   // 需要移动端 UA 的域名（持久化到状态文件）
+// 每本书最近两章的正文（按书 key 归档），用来判断新章节的用词是否和本书对得上
+let bookProfiles = {};
 
 // Chromium 网络错误码 → 中文提示
 const FAIL_TIPS = {
@@ -150,6 +153,7 @@ function loadState() {
     if (obj && obj.readPos) readPos = obj.readPos;
     else if (typeof obj.scrollTop === 'number') readPos = { scrollTop: obj.scrollTop };
     if (obj && Array.isArray(obj.mobileHosts)) mobileHosts = new Set(obj.mobileHosts.filter(Boolean));
+    if (obj && obj.bookProfiles && typeof obj.bookProfiles === 'object') bookProfiles = obj.bookProfiles;
     if (obj && obj.follow) {
       follow = Object.assign({}, DEFAULT_FOLLOW, obj.follow);
       // 旧版本的锚点可能是按「跟错的小窗口」算出来的，一次性作废，启动后按当前窗口位置重建
@@ -174,7 +178,8 @@ function saveState() {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
     fs.writeFileSync(stateFile(), JSON.stringify({
       style, bounds: savedBounds, lastArticle, readPos, follow,
-      mobileHosts: [...mobileHosts]
+      mobileHosts: [...mobileHosts],
+      bookProfiles
     }, null, 2), 'utf8');
   } catch (e) {
     /* 写失败不影响使用 */
@@ -359,7 +364,44 @@ async function extractWindow(wc, url) {
   return data;
 }
 
+function articleText(data) {
+  return (data && data.blocks ? data.blocks : []).map((b) => b.text || '').join('\n');
+}
+
+// 这一章的用词和本书最近两章差得太远 → 大概率抓到了别的小说的拼接内容（假源）
+function checkConsistency(data) {
+  try {
+    if (!data || data.mojibake || data.fromPastedText) return data;
+    const key = profileLib.bookKeyOf(data.url);
+    const res = profileLib.checkText(articleText(data), bookProfiles[key] || []);
+    data.consistency = res;
+    if (res.checked && res.mismatch) data.mismatch = true;
+    else delete data.mismatch;
+    return data;
+  } catch (e) {
+    return data;
+  }
+}
+
+// 只有「正常展示过的章节」才进入基准，坏章/假章不能污染后续判断
+function rememberChapter(data) {
+  try {
+    if (!data || data.mojibake || data.mismatch || data.fromPastedText) return;
+    if ((data.charCount || 0) < 300) return;
+    const key = profileLib.bookKeyOf(data.url);
+    const list = (bookProfiles[key] || []).slice(-1);
+    list.push(articleText(data).slice(0, 2500));
+    bookProfiles[key] = list.slice(-2);
+    const keys = Object.keys(bookProfiles);
+    if (keys.length > 30) delete bookProfiles[keys[0]];   // 只留最近 30 本书
+  } catch (e) {
+    /* 记不住就下次再记 */
+  }
+}
+
 function showArticle(data) {
+  checkConsistency(data);
+  rememberChapter(data);
   lastArticle = data;
   readPos = null;
   saveState();
@@ -394,7 +436,8 @@ async function extractFromBg() {
   sendStatus('已抽取 ' + data.charCount + ' 字 · ' +
     (data.engine === 'readability' ? 'Readability' : '兜底解析') +
     (data.nextChapter ? ' · 已识别下一章' : '') +
-    (data.mojibake ? ' · 站点原文乱码' : ''));
+    (data.mojibake ? ' · 站点原文乱码' : '') +
+    (data.mismatch ? ' · 正文与本书不符' : ''));
 }
 
 /* ---------------- 下一章预取 ---------------- */
@@ -1180,6 +1223,8 @@ ipcMain.handle('gr:append-next', async () => {
   const target = normalizeUrl(href);
   const data = await fetchChapter(target);
   if (!data) return { ok: false, reason: 'fail', tip: lastErrorTip() };
+  checkConsistency(data);
+  rememberChapter(data);
   lastArticle = data;
   saveState();
   const bg = ensureBg();
@@ -1188,6 +1233,32 @@ ipcMain.handle('gr:append-next', async () => {
   prefetchAhead(data.nextChapter);
   return { ok: true, data };
 });
+
+  // 换源：粘贴正文（正版渠道复制下来的一章），直接按当前样式渲染，不参与内容一致性判断
+  ipcMain.on('gr:use-text', (_e, payload) => {
+    const raw = String((payload && payload.text) || '');
+    const paras = raw.split(/\n+/).map((t) => t.replace(/\s+$/, '').trim()).filter((t) => t.length > 0);
+    if (!paras.length) { sendStatus('粘贴内容是空的'); return; }
+    const lines = paras.filter((t) => t.length > 2);
+    if (!lines.length) { sendStatus('粘贴内容太短，没识别到正文'); return; }
+    const base = lastArticle || {};
+    const data = {
+      ok: true,
+      url: base.url || '',
+      title: (payload && payload.title) || base.title || '粘贴的正文',
+      byline: '',
+      siteName: base.siteName || '',
+      engine: 'manual',
+      blocks: lines.map((t) => ({ type: 'p', text: '\u3000\u3000' + t.replace(/^\u3000+/, ''), links: [] })),
+      links: [],
+      charCount: lines.reduce((n, t) => n + t.length, 0),
+      nextChapter: base.nextChapter || null,
+      prevChapter: base.prevChapter || null,
+      fromPastedText: true
+    };
+    showArticle(data);
+    sendStatus('已用粘贴的正文渲染 · ' + data.charCount + ' 字');
+  });
 
   ipcMain.on('gr:hide-reader', () => {
     userHidden = true;
@@ -1265,6 +1336,7 @@ ipcMain.handle('gr:append-next', async () => {
       },
       { type: 'separator' },
       { label: '重新抽取', click: () => extractFromBg().catch(() => {}) },
+      { label: '换源 / 粘贴正文', click: () => { safeSend('gr:fix-open'); } },
       {
         label: '下一章',
         enabled: !!next,

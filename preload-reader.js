@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('gr', {
   resizeBy: (dw, dh, anchorX, anchorY) => ipcRenderer.send('gr:resize-by', { dw, dh, anchorX, anchorY }),
   reanchor: () => ipcRenderer.send('gr:reanchor'),
   contextMenu: (x, y) => ipcRenderer.send('gr:context-menu', { x, y }),
+  useText: (text, title) => ipcRenderer.send('gr:use-text', { text, title }),
   setStyle: (patch) => ipcRenderer.send('gr:set-style', patch),
   setIgnoreMouse: (value) => ipcRenderer.send('gr:ignore-mouse', value),
   setScroll: (top) => ipcRenderer.send('gr:set-scroll', top),
@@ -26,6 +27,11 @@ contextBridge.exposeInMainWorld('gr', {
     const h = (_e, data) => cb(data);
     ipcRenderer.on('gr:style', h);
     return () => ipcRenderer.removeListener('gr:style', h);
+  },
+  onFixOpen: (cb) => {
+    const h = () => cb();
+    ipcRenderer.on('gr:fix-open', h);
+    return () => ipcRenderer.removeListener('gr:fix-open', h);
   },
   onTocOpen: (cb) => {
     const h = () => cb();

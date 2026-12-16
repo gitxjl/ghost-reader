@@ -6,6 +6,9 @@
   const statusEl = document.getElementById('status');
   // 提示条必须放在 #content 里跟随滚动，而 render() 会清空 #content，所以按需重建
   let badEncEl = null;
+  const fixEl = document.getElementById('fix');
+  const fixUrl = document.getElementById('fix-url');
+  const fixText = document.getElementById('fix-text');
   const urlInput = document.getElementById('url-input');
   const btnRead = document.getElementById('btn-read');
   const popupEl = document.getElementById('end-popup');
@@ -102,13 +105,13 @@
     appendBlocks(data);
     chapters.push(data);
     article = data; // 最新一章，供判断下一章链接
-    showBadEnc(article);
+    showNotice(article);
   }
 
-  // 站点把正文存成了乱码（UTF-8 被当 GBK 解码过，字节已丢），抽出来是鬼画符：
-  // 明确告诉用户这是站点数据坏了，不是阅读器出错，并给一个跳到下一章的入口
-  function showBadEnc(data) {
-    if (!data || !data.mojibake) {
+  // 正文有问题的两种情形：站点把正文存成乱码（字节已丢），或者这个源塞的是别的小说的拼接内容。
+  // 都明确告给用户，并给「跳到下一章」和「换源/贴文本」两个出口
+  function showNotice(data) {
+    if (!data || (!data.mojibake && !data.mismatch)) {
       if (badEncEl && badEncEl.parentNode) badEncEl.parentNode.removeChild(badEncEl);
       badEncEl = null;
       return;
@@ -118,7 +121,9 @@
       badEncEl.id = 'bad-enc';
       contentEl.insertBefore(badEncEl, contentEl.firstChild);
     }
-    badEncEl.innerHTML = '⚠ 本章站点原文是乱码（站点数据损坏，没法还原）';
+    badEncEl.innerHTML = data.mojibake
+      ? '⚠ 本章站点原文是乱码（站点数据损坏，没法还原）'
+      : '⚠ 本章正文和本书前文几乎不重合，这个源多半塞了别的小说的拼接内容';
     const jump = document.createElement('b');
     jump.textContent = '　跳到下一章 →';
     jump.addEventListener('click', () => {
@@ -128,6 +133,10 @@
       }
     });
     badEncEl.appendChild(jump);
+    const fix = document.createElement('b');
+    fix.textContent = '　换源 / 贴文本';
+    fix.addEventListener('click', () => fixOpen());
+    badEncEl.appendChild(fix);
   }
 
   function render() {
@@ -159,7 +168,7 @@
 
     statusEl.textContent = (article.siteName || article.title || '') +
       (article.charCount ? ' · ' + article.charCount + '字' : '');
-    showBadEnc(article);
+    showNotice(article);
     contentEl.scrollTop = 0;
   }
 
@@ -178,7 +187,7 @@
   }
 
   window.gr.onArticle((data) => {
-    article = data; savedPos = null; navLock = false; hideEndPopup(); tocClose(); render(); showBadEnc(article);
+    article = data; savedPos = null; navLock = false; hideEndPopup(); tocClose(); render(); showNotice(article);
     if (pendingTail) {
       pendingTail = false;
       scrollToTail();
@@ -482,6 +491,43 @@
   }
 
   tocCloseEl.addEventListener('click', tocClose);
+
+  /* ---------------- 换源 / 贴文本 ---------------- */
+
+  function fixOpen() {
+    if (!fixEl) return;
+    if (badEncEl) badEncEl.style.display = 'none';   // 收起正文顶部的提示条，别和面板打架
+    fixEl.classList.add('open');
+    if (fixUrl && article && article.url) fixUrl.value = '';
+    setTimeout(() => { if (fixText) fixText.focus(); }, 30);
+  }
+
+  function fixClose() {
+    if (!fixEl) return;
+    fixEl.classList.remove('open');
+    if (badEncEl) badEncEl.style.display = 'block';
+    if (article) showNotice(article);
+  }
+
+  document.getElementById('fix-close').addEventListener('click', fixClose);
+
+  document.getElementById('fix-url-go').addEventListener('click', () => {
+    const v = (fixUrl.value || '').trim();
+    if (!/^https?:\/\//i.test(v)) { statusEl.textContent = '请填一个完整网址（http/https 开头）'; return; }
+    flushPos();
+    fixEl.classList.remove('open');
+    window.gr.navigate(v);
+  });
+
+  document.getElementById('fix-text-go').addEventListener('click', () => {
+    const v = (fixText.value || '').trim();
+    if (v.length < 20) { statusEl.textContent = '先粘贴这一章的正文'; return; }
+    fixEl.classList.remove('open');
+    window.gr.useText(v, article && article.title);
+    fixText.value = '';
+  });
+
+  window.gr.onFixOpen(fixOpen);
   window.gr.onTocOpen(() => {
     if (!article) { window.gr.hide(); return; }
     tocLoad().catch(() => tocRender({ items: [] }));
@@ -489,13 +535,14 @@
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (fixEl && fixEl.classList.contains('open')) { fixClose(); return; }
       if (tocOpen()) { tocClose(); return; }
       if (e.target && e.target.tagName === 'INPUT') e.target.blur();
       else { flushPos(); window.gr.hide(); }
       return;
     }
     // 输入框内保留原生光标移动，不做翻页
-    if (e.target && e.target.tagName === 'INPUT') return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
     const nextKeys = ['PageDown', 'ArrowDown', ' '];
     const prevKeys = ['PageUp', 'ArrowUp'];
     if (nextKeys.includes(e.key)) {
