@@ -164,8 +164,27 @@ function pickChapterLinks(doc, base, currentUrl) {
 
 // 站点把 UTF-8 正文按 GBK 解码后再存成 UTF-8，就会出现「銆銆」「锛岃」这类鬼画符。
 // 少数情况下能原样逆推回来；多数情况字节已丢，修不回来，只能识别出来告诉用户。
+// 乱码特征字：GBK 双字节被按 UTF-8 拆开时必然出现的几个字（“銆”来自全角空格，“锛”来自标点），
+// 加上 Windows 系乱码的经典产物“锟斤拷”“烫烫烫”“屯屯屯”和替换符 U+FFFD。
+// 这几个字在正常中文正文里几乎不出现，所以与站点、书名无关，换哪本小说都成立。
 const MOJIBAKE_MARKS = new Set('\u9286\u951b\u9425\u951f\u92ae\u76c8\u93ae\u9577\u9553\u954f\u9519\u94ea\u951d\u93c8\u940d'.split(''));
-const MOJIBAKE_RE = /[\u9286\u951b\u9425\u951f\u92ae\u954f\u93ae\u9577]/g;
+const MOJIBAKE_RE = /[\u9286\u951b\u9425\u951f\u92ae\u954f\u93ae\u9577\uFFFD]|\u951F\u65A4\u62F7|\u70EB\u70EB\u70EB|\u5C6F\u5C6F\u5C6F/g;
+
+// 第二个信号：乱码会把字节硬塞进生僻字区，正常小说正文的生僻字占比极低（<1%）
+function rareCharRatio(text) {
+  let rare = 0;
+  let n = 0;
+  for (const ch of text) {
+    n += 1;
+    const cp = ch.codePointAt(0);
+    if ((cp >= 0x3400 && cp <= 0x4DBF) ||      // CJK 扩展 A
+        (cp >= 0x20000 && cp <= 0x3134F) ||    // 扩展 B~G
+        (cp >= 0xE000 && cp <= 0xF8FF)) {      // 私用区
+      rare += 1;
+    }
+  }
+  return rare / Math.max(1, n);
+}
 
 function mojibakeScore(text) {
   const s = String(text || '');
@@ -193,8 +212,9 @@ function tryRepairMojibake(text) {
 function normalizeEncoding(blocks) {
   const text = blocks.map((b) => b.text).join(' ');
   const hits = (text.match(MOJIBAKE_RE) || []).length;
-  // 正常中文里几乎不会出现这几个字；同时要求出现 3 次以上，避免误伤
-  if (hits < 3 || mojibakeScore(text) < 0.03) return { blocks, mojibake: false };
+  const rare = rareCharRatio(text);
+  // 命中任一信号就当作疑似乱码：特征字 >=3 次，或生僻字占比 >=3%（正常中文远达不到）
+  if (hits < 3 && rare < 0.03) return { blocks, mojibake: false };
   const fixedText = tryRepairMojibake(text);
   if (mojibakeScore(fixedText) < 0.01) {
     const fixedBlocks = blocks.map((b) => ({ ...b, text: tryRepairMojibake(b.text) }));
@@ -361,4 +381,5 @@ function bookUrlOf(url) {
   return m ? m[1] + m[2] + '/' : null;
 }
 
-module.exports = { extractArticle, extractToc, bookUrlOf, mojibakeScore, NEXT_PATTERN, PREV_PATTERN };
+module.exports = {
+  rareCharRatio, extractArticle, extractToc, bookUrlOf, mojibakeScore, NEXT_PATTERN, PREV_PATTERN };
