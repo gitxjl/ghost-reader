@@ -4,6 +4,8 @@
   const contentEl = document.getElementById('content');
   const emptyEl = document.getElementById('empty');
   const statusEl = document.getElementById('status');
+  // 提示条必须放在 #content 里跟随滚动，而 render() 会清空 #content，所以按需重建
+  let badEncEl = null;
   const urlInput = document.getElementById('url-input');
   const btnRead = document.getElementById('btn-read');
   const popupEl = document.getElementById('end-popup');
@@ -100,6 +102,32 @@
     appendBlocks(data);
     chapters.push(data);
     article = data; // 最新一章，供判断下一章链接
+    showBadEnc(article);
+  }
+
+  // 站点把正文存成了乱码（UTF-8 被当 GBK 解码过，字节已丢），抽出来是鬼画符：
+  // 明确告诉用户这是站点数据坏了，不是阅读器出错，并给一个跳到下一章的入口
+  function showBadEnc(data) {
+    if (!data || !data.mojibake) {
+      if (badEncEl && badEncEl.parentNode) badEncEl.parentNode.removeChild(badEncEl);
+      badEncEl = null;
+      return;
+    }
+    if (!badEncEl) {
+      badEncEl = document.createElement('div');
+      badEncEl.id = 'bad-enc';
+      contentEl.insertBefore(badEncEl, contentEl.firstChild);
+    }
+    badEncEl.innerHTML = '⚠ 本章站点原文是乱码（站点数据损坏，没法还原）';
+    const jump = document.createElement('b');
+    jump.textContent = '　跳到下一章 →';
+    jump.addEventListener('click', () => {
+      if (article && article.nextChapter && article.nextChapter.href) {
+        flushPos();
+        window.gr.navigate(article.nextChapter.href);
+      }
+    });
+    badEncEl.appendChild(jump);
   }
 
   function render() {
@@ -109,6 +137,7 @@
     restoreTimers.forEach(clearTimeout);
     restoreTimers = [];
 
+    badEncEl = null;
     if (!article || !article.blocks || !article.blocks.length) {
       contentEl.appendChild(emptyEl);
       emptyEl.style.display = '';
@@ -130,6 +159,7 @@
 
     statusEl.textContent = (article.siteName || article.title || '') +
       (article.charCount ? ' · ' + article.charCount + '字' : '');
+    showBadEnc(article);
     contentEl.scrollTop = 0;
   }
 
@@ -148,7 +178,7 @@
   }
 
   window.gr.onArticle((data) => {
-    article = data; savedPos = null; navLock = false; hideEndPopup(); tocClose(); render();
+    article = data; savedPos = null; navLock = false; hideEndPopup(); tocClose(); render(); showBadEnc(article);
     if (pendingTail) {
       pendingTail = false;
       scrollToTail();

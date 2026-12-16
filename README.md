@@ -183,6 +183,13 @@ cd native && swiftc -O -o follow-watch follow-watch.swift
 现在加载时如果读到这句提示，会自动换成 iPhone UA 再请求一次，并把该域名记进状态文件（`mobileHosts`）；
 之后同一站点的章节、预取、翻页都直接用移动 UA，不再白试一遍桌面 UA。其余站点不受影响。
 
+### 站点把正文存成了乱码
+少数章节抓下来是「銆銆涓庢ゅ悓镞躲」这种鬼画符：站点自己把 UTF-8 正文按 GBK 解码后又存回 UTF-8，
+字节已经丢了，读出来是「銆」这类只会出现在乱码里的字。
+阅读器会先按 GB18030 反向试还原一次（能还原就还原）；还原不了就判定为站点数据损坏，
+在正文顶部显示一条提示「本章站点原文是乱码（站点数据损坏，没法还原）」，并给一个跳到下一章的入口。
+正常章节不会命中，判定门槛是「乱码特征字出现 ≥3 次且占比 ≥3%」。
+
 ### 安全设计
 
 - 网页视图 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`
@@ -198,7 +205,7 @@ cd native && swiftc -O -o follow-watch follow-watch.swift
 | 文件 | 作用 |
 |---|---|
 | `main.js` | 主进程：隐藏窗 / 阅读窗、跟随、目录、预取、IPC、快捷键、状态持久化 |
-| `extract.js` | 正文与目录抽取（Readability + 兜底 + 章节链接识别） |
+| `extract.js` | 正文与目录抽取、章节链接识别、乱码章节识别与还原尝试 |
 | `reader.html` / `reader.js` | 透明阅读窗的界面、翻页、目录面板 |
 | `preload-reader.js` | contextBridge 白名单桥接 |
 | `native/follow-watch.swift` | 跟随探针源码；编译产物 `native/follow-watch` 不入库（缺失时自动退回 osascript） |

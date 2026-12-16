@@ -160,6 +160,49 @@ function pickChapterLinks(doc, base, currentUrl) {
  * @param {string} html 渲染后的 document.documentElement.outerHTML
  * @param {string} url  页面 URL
  */
+/* ---------------- 乱码（站点数据损坏）识别与修复 ---------------- */
+
+// 站点把 UTF-8 正文按 GBK 解码后再存成 UTF-8，就会出现「銆銆」「锛岃」这类鬼画符。
+// 少数情况下能原样逆推回来；多数情况字节已丢，修不回来，只能识别出来告诉用户。
+const MOJIBAKE_MARKS = new Set('\u9286\u951b\u9425\u951f\u92ae\u76c8\u93ae\u9577\u9553\u954f\u9519\u94ea\u951d\u93c8\u940d'.split(''));
+const MOJIBAKE_RE = /[\u9286\u951b\u9425\u951f\u92ae\u954f\u93ae\u9577]/g;
+
+function mojibakeScore(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  const hits = (s.match(MOJIBAKE_RE) || []).length;
+  return hits / Math.max(1, s.length);
+}
+
+// 用 GB18030 把鬼画符还原成字节再按 UTF-8 解读；只在「明显变干净」时才采纳
+function tryRepairMojibake(text) {
+  let iconv = null;
+  try { iconv = require('iconv-lite'); } catch (e) { return text; }
+  try {
+    const bytes = iconv.encode(text, 'gb18030');
+    const fixed = iconv.decode(bytes, 'utf8');
+    if (fixed.indexOf('\uFFFD') !== -1) return text;         // 有坏字节，说明已经丢信息
+    if (mojibakeScore(fixed) > 0.01) return text;            // 修完还是鬼画符
+    return fixed;
+  } catch (e) {
+    return text;
+  }
+}
+
+// 返回 { blocks, mojibake }：先试修复，修不动就打标记
+function normalizeEncoding(blocks) {
+  const text = blocks.map((b) => b.text).join(' ');
+  const hits = (text.match(MOJIBAKE_RE) || []).length;
+  // 正常中文里几乎不会出现这几个字；同时要求出现 3 次以上，避免误伤
+  if (hits < 3 || mojibakeScore(text) < 0.03) return { blocks, mojibake: false };
+  const fixedText = tryRepairMojibake(text);
+  if (mojibakeScore(fixedText) < 0.01) {
+    const fixedBlocks = blocks.map((b) => ({ ...b, text: tryRepairMojibake(b.text) }));
+    return { blocks: fixedBlocks, mojibake: false, repaired: true };
+  }
+  return { blocks, mojibake: true };
+}
+
 function extractArticle(html, url) {
   if (!html || typeof html !== 'string') return { ok: false, reason: 'empty-html' };
 
@@ -230,8 +273,14 @@ function extractArticle(html, url) {
 
   if (!charCount) return { ok: false, reason: 'no-text' };
 
+  const enc = normalizeEncoding(blocks);
+  blocks = enc.blocks;
+  const finalCharCount = blocks.reduce((n, b) => n + b.text.length, 0);
+
   return {
     ok: true,
+    mojibake: enc.mojibake,
+    repairedEncoding: !!enc.repaired,
     url: /^https?:/i.test(url || '') ? url : base,
     title,
     byline: usedReadability ? cleanText(result.byline) : '',
@@ -239,7 +288,7 @@ function extractArticle(html, url) {
     engine: usedReadability ? 'readability' : 'fallback',
     blocks,
     links,
-    charCount,
+    charCount: finalCharCount,
     nextChapter: chapters.next[0] || null,
     nextCandidates: chapters.next,
     prevChapter: chapters.prev[0] || null,
@@ -312,4 +361,4 @@ function bookUrlOf(url) {
   return m ? m[1] + m[2] + '/' : null;
 }
 
-module.exports = { extractArticle, extractToc, bookUrlOf, NEXT_PATTERN, PREV_PATTERN };
+module.exports = { extractArticle, extractToc, bookUrlOf, mojibakeScore, NEXT_PATTERN, PREV_PATTERN };

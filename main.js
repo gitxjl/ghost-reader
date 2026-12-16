@@ -393,7 +393,8 @@ async function extractFromBg() {
   showArticle(data);
   sendStatus('已抽取 ' + data.charCount + ' 字 · ' +
     (data.engine === 'readability' ? 'Readability' : '兜底解析') +
-    (data.nextChapter ? ' · 已识别下一章' : ''));
+    (data.nextChapter ? ' · 已识别下一章' : '') +
+    (data.mojibake ? ' · 站点原文乱码' : ''));
 }
 
 /* ---------------- 下一章预取 ---------------- */
