@@ -178,6 +178,11 @@ cd native && swiftc -O -o follow-watch follow-watch.swift
 
 **网络容错**：站点换证窗口期会返回主机名不匹配的坏证书，Chromium 直接拒绝。对小说站点放行这类证书错误（其他站点照旧严格校验），目录抓取额外用 Node https 兜底；失败会自动重试一次，并在界面上给出具体原因，目录面板里还有「点这里重试」。
 
+### 只认手机端的站点
+有一类小说站直接拒绝桌面访问（桌面 UA 返回 403「PC端访问受限，请使用移动设备访问」）。
+现在加载时如果读到这句提示，会自动换成 iPhone UA 再请求一次，并把该域名记进状态文件（`mobileHosts`）；
+之后同一站点的章节、预取、翻页都直接用移动 UA，不再白试一遍桌面 UA。其余站点不受影响。
+
 ### 安全设计
 
 - 网页视图 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`

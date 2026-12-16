@@ -50,6 +50,11 @@ const EXTRACT_TIMEOUT_MS = 20000;
 const SETTLE_MS = 1500;          // 页面加载后等待 JS 懒渲染的时间
 // 去掉 Electron 标识，否则起点/QQ阅读/笔趣阁这类站点的反爬会识别出内嵌壳、拦截访问
 const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+// 有些小说站只放行手机端（桌面 UA 直接 403「PC端访问受限，请使用移动设备访问」），
+// 遇到这类站点自动切这个 UA 重试一次，并记住这个域名，后续章节不再白试一遍桌面 UA
+const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+const PC_ONLY_BLOCK = /PC端访问受限|请使用移动设备|请在手机(端|上)?访问|仅支持移动端/;
+let mobileHosts = new Set();   // 需要移动端 UA 的域名（持久化到状态文件）
 
 // Chromium 网络错误码 → 中文提示
 const FAIL_TIPS = {
@@ -144,6 +149,7 @@ function loadState() {
     if (obj && obj.lastArticle) lastArticle = obj.lastArticle;
     if (obj && obj.readPos) readPos = obj.readPos;
     else if (typeof obj.scrollTop === 'number') readPos = { scrollTop: obj.scrollTop };
+    if (obj && Array.isArray(obj.mobileHosts)) mobileHosts = new Set(obj.mobileHosts.filter(Boolean));
     if (obj && obj.follow) {
       follow = Object.assign({}, DEFAULT_FOLLOW, obj.follow);
       // 旧版本的锚点可能是按「跟错的小窗口」算出来的，一次性作废，启动后按当前窗口位置重建
@@ -167,7 +173,8 @@ function saveState() {
   try {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
     fs.writeFileSync(stateFile(), JSON.stringify({
-      style, bounds: savedBounds, lastArticle, readPos, follow
+      style, bounds: savedBounds, lastArticle, readPos, follow,
+      mobileHosts: [...mobileHosts]
     }, null, 2), 'utf8');
   } catch (e) {
     /* 写失败不影响使用 */
@@ -267,6 +274,43 @@ function ensureBg() {
   });
 
   return bgWin;
+}
+
+/* ---------------- 桌面/移动端 UA 自适应 ---------------- */
+
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ''; }
+}
+
+function uaFor(url) {
+  const host = hostOf(url);
+  return host && mobileHosts.has(host) ? MOBILE_UA : BROWSER_UA;
+}
+
+// 页面是不是在拒绝桌面端（403 页面的正文里会直接写这句话）
+async function pcOnlyBlocked(wc) {
+  const text = await safeEval(wc,
+    '((document.body && document.body.innerText) || "")' +
+    '.slice(0, 400).replace(/\\s+/g, " ")');
+  return !!text && PC_ONLY_BLOCK.test(text);
+}
+
+// 统一的导航入口：先按域名选 UA；若站点只认手机端，就记住这个域名并用移动 UA 再加载一次
+async function navigate(wc, url) {
+  const host = hostOf(url);
+  wc.setUserAgent(uaFor(url));
+  await withTimeout(wc.loadURL(url), 30000, '页面加载');
+  await waitSettled(wc, SETTLE_MS);
+
+  if (await pcOnlyBlocked(wc)) {
+    if (host) { mobileHosts.add(host); saveState(); }
+    console.log('[ua] 站点只认手机端，切换移动 UA 重试：', host);
+    wc.setUserAgent(MOBILE_UA);
+    await withTimeout(wc.loadURL(url), 30000, '页面加载');
+    await waitSettled(wc, SETTLE_MS);
+    return true;
+  }
+  return mobileHosts.has(host);
 }
 
 // 等页面真正加载完，再留一段时间给 JS 懒渲染；站点内部重载会反复触发 stop-loading，
@@ -402,7 +446,7 @@ async function loadForPrefetch(href) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     lastLoadError = null;
     try {
-      await withTimeout(wc.loadURL(href), 30000, '预加载');
+      await navigate(wc, href);
     } catch (e) {
       const code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
       if (attempt < 3) {
@@ -486,6 +530,7 @@ async function goToChapter(href) {
     showArticle(hit);
     // 后台把当前窗同步到该章（下一章预取已由 showArticle 触发）
     const bg = ensureBg();
+    bg.webContents.setUserAgent(uaFor(target));
     bg.webContents.loadURL(target).catch(() => {});
     return;
   }
@@ -631,8 +676,7 @@ async function openUrl(url, round = 0) {
     const wc = bg.webContents;
     sendStatus(attempt > 1 ? '正在重试打开…' : '正在打开页面…');
     try {
-      await withTimeout(wc.loadURL(url), 30000, '页面加载');
-      await waitSettled(wc, SETTLE_MS);
+      await navigate(wc, url);
       await extractFromBg();
       return;
     } catch (e) {
@@ -1138,6 +1182,7 @@ ipcMain.handle('gr:append-next', async () => {
   lastArticle = data;
   saveState();
   const bg = ensureBg();
+  bg.webContents.setUserAgent(uaFor(target));
   bg.webContents.loadURL(target).catch(() => {});
   prefetchAhead(data.nextChapter);
   return { ok: true, data };
