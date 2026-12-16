@@ -62,6 +62,10 @@ let bookProfiles = {};
 // Chromium 网络错误码 → 中文提示
 const FAIL_TIPS = {
   '-2': '连接失败',
+  '-101': '连接被站点重置（多半是请求太密被限速），正在重试',
+  '-100': '连接被关闭，正在重试',
+  '-104': '连接失败，正在重试',
+  '-324': '服务器返回空响应，正在重试',
   '-7': '连接超时，站点可能挂了或当前网络不通',
   '-32': '服务器返回空响应（可能被反爬拦截或站点异常）',
   '-105': '域名无法解析',
@@ -78,7 +82,9 @@ const FAIL_TIPS = {
 };
 
 // 网络抖动类错误：Wi-Fi/VPN 切换、短暂断连、DNS 临时解析失败，通常几秒内自愈，值得多试几次
-const TRANSIENT_NET_CODES = new Set(['-2', '-7', '-21', '-106', '-109', '-118', '-137']);
+// 网络抖动 / 站点限速类错误：都会在几秒内自愈，退避时间给长一点
+// -101 连接被重置在小书站很常见（同一 IP 短时间内请求太多会被 RST）
+const TRANSIENT_NET_CODES = new Set(['-2', '-7', '-21', '-100', '-101', '-104', '-106', '-109', '-118', '-137', '-324']);
 
 const DEFAULT_STYLE = {
   opacity: 1,        // 阅读窗整体不透明度
@@ -369,11 +375,33 @@ function articleText(data) {
 }
 
 // 这一章的用词和本书最近两章差得太远 → 大概率抓到了别的小说的拼接内容（假源）
+function sameUrl(a, b) {
+  const x = normalizeUrl(a);
+  const y = normalizeUrl(b);
+  return !!x && !!y && x === y;
+}
+
+function profileEntries(key) {
+  return (bookProfiles[key] || [])
+    .map((e) => (typeof e === 'string' ? { url: '', text: e } : e))
+    .filter((e) => e && e.text);
+}
+
 function checkConsistency(data) {
   try {
     if (!data || data.mojibake || data.fromPastedText) return data;
     const key = profileLib.bookKeyOf(data.url);
-    const res = profileLib.checkText(articleText(data), bookProfiles[key] || []);
+    const list = profileEntries(key);
+    // 只在「基准里确实有本章的上一章」时才比对：跳章、换页但缺上一章时不判断，避免误报
+    const prev = data.prevChapter && data.prevChapter.href;
+    const idx = prev ? list.findIndex((e) => sameUrl(e.url, prev)) : -1;
+    if (idx < 0) {
+      data.consistency = { checked: false, mismatch: false, ratio: 0 };
+      delete data.mismatch;
+      return data;
+    }
+    const base = list.slice(Math.max(0, idx - 1), idx + 1).map((e) => e.text);
+    const res = profileLib.checkText(articleText(data), base);
     data.consistency = res;
     if (res.checked && res.mismatch) data.mismatch = true;
     else delete data.mismatch;
@@ -389,9 +417,9 @@ function rememberChapter(data) {
     if (!data || data.mojibake || data.mismatch || data.fromPastedText) return;
     if ((data.charCount || 0) < 300) return;
     const key = profileLib.bookKeyOf(data.url);
-    const list = (bookProfiles[key] || []).slice(-1);
-    list.push(articleText(data).slice(0, 2500));
-    bookProfiles[key] = list.slice(-2);
+    const list = profileEntries(key).slice(-2);
+    list.push({ url: data.url, text: articleText(data).slice(0, 2500) });
+    bookProfiles[key] = list.slice(-3);
     const keys = Object.keys(bookProfiles);
     if (keys.length > 30) delete bookProfiles[keys[0]];   // 只留最近 30 本书
   } catch (e) {
@@ -494,7 +522,7 @@ async function loadForPrefetch(href) {
     } catch (e) {
       const code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
       if (attempt < 3) {
-        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1000 : 500) * attempt, 2500);
+        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1800 : 500) * attempt, 4000);
         await new Promise((r) => setTimeout(r, delay));
         continue;
       }
@@ -516,8 +544,28 @@ function lastErrorTip() {
 }
 
 // 预取窗同一时间只能加载一个页面：所有用它的任务排队执行，避免互相跳转导致抓到别人
+// 每两次抓取之间至少隔这么久：小书站对短时间内的连续请求会直接 RST
+const PREFETCH_GAP_MS = 1100;
+let prefetchLastAt = 0;
+
 function queuePrefetch(task) {
-  const run = prefetchChain.then(task, task);
+  const run = prefetchChain.then(async () => {
+    const gap = Date.now() - prefetchLastAt;
+    if (gap < PREFETCH_GAP_MS) await new Promise((r) => setTimeout(r, PREFETCH_GAP_MS - gap));
+    try {
+      return await task();
+    } finally {
+      prefetchLastAt = Date.now();
+    }
+  }, async () => {
+    const gap = Date.now() - prefetchLastAt;
+    if (gap < PREFETCH_GAP_MS) await new Promise((r) => setTimeout(r, PREFETCH_GAP_MS - gap));
+    try {
+      return await task();
+    } finally {
+      prefetchLastAt = Date.now();
+    }
+  });
   prefetchChain = run.then(() => {}, () => {});
   return run;
 }
@@ -727,7 +775,7 @@ async function openUrl(url, round = 0) {
       lastErr = e;
       code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
       if (attempt < 3) {
-        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1200 : 600) * attempt, 3000);
+        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1800 : 600) * attempt, 4000);
         await new Promise((r) => setTimeout(r, delay));
       }
     }
@@ -736,7 +784,7 @@ async function openUrl(url, round = 0) {
   const tip = FAIL_TIPS[String(code)] || (lastErr && lastErr.message) || '未知错误';
   sendStatus('页面打不开：' + tip);
   // 断连 / 网络切换通常几秒内自愈，6 秒后再自动补一次（最多补两轮）
-  if (TRANSIENT_NET_CODES.has(String(code)) && round < 2) {
+  if (TRANSIENT_NET_CODES.has(String(code)) && round < 3) {
     if (openUrlRetryTimer) clearTimeout(openUrlRetryTimer);
     openUrlRetryTimer = setTimeout(() => { openUrlRetryTimer = null; openUrl(url, round + 1); }, 6000);
   }
@@ -1221,7 +1269,12 @@ ipcMain.handle('gr:append-next', async () => {
   const href = lastArticle && lastArticle.nextChapter && lastArticle.nextChapter.href;
   if (!href) return { ok: false, reason: 'end' };
   const target = normalizeUrl(href);
-  const data = await fetchChapter(target);
+  let data = await fetchChapter(target);
+  if (!data) {
+    // 站点限速断连很常见，等两秒半自动补一次，用户不必再点
+    await new Promise((r) => setTimeout(r, 2500));
+    data = await fetchChapter(target);
+  }
   if (!data) return { ok: false, reason: 'fail', tip: lastErrorTip() };
   checkConsistency(data);
   rememberChapter(data);
