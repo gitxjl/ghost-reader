@@ -18,6 +18,7 @@
 
 const { app, BrowserWindow, ipcMain, globalShortcut, shell, Menu, screen, net } = require('electron');
 const https = require('https');
+const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const { execFile, spawn } = require('child_process');
@@ -307,17 +308,17 @@ async function pcOnlyBlocked(wc) {
 }
 
 // 统一的导航入口：先按域名选 UA；若站点只认手机端，就记住这个域名并用移动 UA 再加载一次
-async function navigate(wc, url) {
+async function navigate(wc, url, timeoutMs = 30000) {
   const host = hostOf(url);
   wc.setUserAgent(uaFor(url));
-  await withTimeout(wc.loadURL(url), 30000, '页面加载');
+  await withTimeout(wc.loadURL(url), timeoutMs, '页面加载');
   await waitSettled(wc, SETTLE_MS);
 
   if (await pcOnlyBlocked(wc)) {
     if (host) { mobileHosts.add(host); saveState(); }
     console.log('[ua] 站点只认手机端，切换移动 UA 重试：', host);
     wc.setUserAgent(MOBILE_UA);
-    await withTimeout(wc.loadURL(url), 30000, '页面加载');
+    await withTimeout(wc.loadURL(url), timeoutMs, '页面加载');
     await waitSettled(wc, SETTLE_MS);
     return true;
   }
@@ -514,26 +515,41 @@ function prefetchTake(href) {
 async function loadForPrefetch(href) {
   const pw = ensurePrefetch();
   const wc = pw.webContents;
+  let nodeSide = null;            // 浏览器失败后才开的直连兜底，避免每次翻页都双倍请求
+  const nodeRacer = () => (nodeSide ? nodeSide.then((d) => (d ? { node: d } : new Promise(() => {}))) : new Promise(() => {}));
   // 网络/证书抖动退避重试，避免一次失败就让「下一章」直接不可用
   for (let attempt = 1; attempt <= 3; attempt++) {
     lastLoadError = null;
     try {
-      await navigate(wc, href);
+      await navigate(wc, href, 15000);
     } catch (e) {
       const code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
+      // 超时但页面已经就绪，当成功
+      if (!code && frameAlive(wc) && sameUrl(wc.getURL(), href)) break;
+      if (!nodeSide) nodeSide = fetchByNode(href, 20000).catch(() => null);
       if (attempt < 3) {
-        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1800 : 500) * attempt, 4000);
-        await new Promise((r) => setTimeout(r, delay));
+        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1200 : 500) * attempt, 3000);
+        const raced = await Promise.race([
+          new Promise((r) => setTimeout(() => r({ timeout: true }), delay)),
+          nodeRacer()
+        ]);
+        if (raced && raced.node) return raced.node;
         continue;
       }
-      return null;
+      break;
     }
     await waitSettled(wc, SETTLE_MS);
     const data = await extractWindow(wc, href);
     if (data) return data;
     if (attempt < 3) await new Promise((r) => setTimeout(r, 500));
   }
-  return null;
+  // 浏览器这条路彻底不通时，用 Node 直连兜底（下一章不至于卡死）
+  if (nodeSide) {
+    const d = await nodeSide;
+    if (d) return d;
+    return null;
+  }
+  return await fetchByNode(href);
 }
 
 // 把加载失败翻译成一句人话，给阅读窗直接显示
@@ -640,12 +656,13 @@ function hostTolerant(url) {
 
 // net.fetch 走 Chromium 的证书校验，遇到白名单站点的坏证书会直接失败；
 // 这里用 Node 的 https 再抓一次（仅白名单站点、仅证书问题兜底），保证目录能出来
-function fetchHtmlNode(url, timeoutMs = 20000) {
+function fetchHtmlNode(url, timeoutMs = 20000, ua = TOC_UA, insecure = true) {
+  const mod = String(url).startsWith('http:') ? http : https;
   return new Promise((resolve) => {
     let done = false;
-    const req = https.request(url, {
-      headers: { 'user-agent': TOC_UA, 'accept-language': 'zh-CN,zh;q=0.9' },
-      rejectUnauthorized: false,
+    const req = mod.request(url, {
+      headers: { 'user-agent': ua, 'accept-language': 'zh-CN,zh;q=0.9' },
+      rejectUnauthorized: !insecure,
       timeout: timeoutMs,
     }, (res) => {
       if (res.statusCode >= 400) { res.resume(); done = true; resolve(''); return; }
@@ -675,9 +692,12 @@ async function fetchHtml(url, timeoutMs = 20000) {
     } catch (e) {
       console.error('[toc] 抓取失败', attempt, url, e.message);
       if (attempt === 2) {
-        if (hostTolerant(url)) {
-          const html = await fetchHtmlNode(url);
-          if (html) return html;
+        // Chromium 网络层失败（超时/崩溃/代理卡死）时，Node 直连再抓一次；
+        // 证书白名单站点本来就只认这条路，其他站点多一条兜底总比直接报错强
+        const html = await fetchHtmlNode(url, 20000, uaFor(url));
+        if (html) {
+          if (!hostTolerant(url)) console.warn('[toc] Chromium 抓取失败，改用 Node 直连成功', url);
+          return html;
         }
         return null;
       }
@@ -689,6 +709,20 @@ async function fetchHtml(url, timeoutMs = 20000) {
   return null;
 }
 
+
+// Chromium 网络栈整体失灵时（ERR_CONNECTION_TIMED_OUT / 网络服务崩溃 / 系统代理把请求卡死），
+// 用 Node 直连再抓一次：小说站正文都是静态 HTML，不需要浏览器渲染，这条路绕开 Chromium 的网络层。
+async function fetchByNode(url, timeoutMs = 20000) {
+  const ua = uaFor(url);
+  // 只对证书白名单站点放宽证书校验；其他站点保持正常校验，不能因为兜底就跳过安全检查
+  const html = await fetchHtmlNode(url, timeoutMs, ua, hostTolerant(url));
+  if (!html) return null;
+  try {
+    const data = extractArticle(html, url);
+    if (data && data.ok && data.blocks && data.blocks.length) return data;
+  } catch (e) { /* 解析失败就当没抓到 */ }
+  return null;
+}
 
 async function loadToc() {
   const cur = lastArticle && lastArticle.url;
@@ -759,32 +793,80 @@ let openUrlRetryTimer = null;
 async function openUrl(url, round = 0) {
   url = normalizeUrl(url);
   if (!url) return;
+  sendStatus('正在打开页面…');
 
-  let lastErr = null;
-  let code = '';
-  // 网络抖动类错误退避多试几次；帧已被销毁时下一轮 ensureBg 重建后台窗
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const bg = ensureBg();
-    const wc = bg.webContents;
-    sendStatus(attempt > 1 ? '正在重试打开…' : '正在打开页面…');
-    try {
-      await navigate(wc, url);
-      await extractFromBg();
-      return;
-    } catch (e) {
-      lastErr = e;
-      code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
-      if (attempt < 3) {
-        const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1800 : 600) * attempt, 4000);
-        await new Promise((r) => setTimeout(r, delay));
+  // 并行两条路：
+  //  A. Chromium 正常加载（能跑 JS、带登录态、走系统代理）——首选
+  //  B. Node 直连抓 HTML —— 兜底。Chromium 网络层整体卡死时（CONNECTION_TIMED_OUT、
+  //     "Network service crashed"、系统代理把请求挂住），A 会一路超时，B 往往秒通。
+  // 谁先成功用谁，A 失败时不用干等三次 30 秒重试。
+  const nodeSide = fetchByNode(url, 25000).catch(() => null);
+  const nodeRacer = nodeSide.then((d) => (d ? { node: d } : new Promise(() => {})));
+
+  const navSide = (async () => {
+    let lastErr = null;
+    let code = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const bg = ensureBg();
+      const wc = bg.webContents;
+      if (attempt > 1) sendStatus('正在重试打开…');
+      try {
+        await navigate(wc, url, 12000);
+        return { ok: true };
+      } catch (e) {
+        lastErr = e;
+        code = String((e && e.errorCode) || (lastLoadError && lastLoadError.code) || '');
+        // 纯超时（页面慢但已经加载出来了）不算网络故障：直接当成功，走正常抽取
+        if (!code && frameAlive(wc) && sameUrl(wc.getURL(), url)) {
+          console.log('[openUrl] 加载慢但页面已就绪，按成功处理');
+          return { ok: true };
+        }
+        console.log('[openUrl] 第', attempt, '次失败', code, (e && e.message) || '', 'getURL=', wc.getURL());
+        if (attempt < 3) {
+          const delay = Math.min((TRANSIENT_NET_CODES.has(code) ? 1200 : 500) * attempt, 3000);
+          // 退避期间如果直连那条路已经通了，就别再等浏览器了
+          const raced = await Promise.race([
+            new Promise((r) => setTimeout(() => r({ timeout: true }), delay)),
+            nodeRacer
+          ]);
+          if (raced && raced.node) return { node: raced.node };
+        }
       }
     }
+    return { ok: false, code, lastErr };
+  })();
+
+  const res = await navSide;
+
+  if (res.node) {
+    showArticle(res.node);
+    sendStatus('已抽取 ' + res.node.charCount + ' 字 · 直连兜底（浏览器网络层卡住了）' +
+      (res.node.nextChapter ? ' · 已识别下一章' : '') +
+      (res.node.mojibake ? ' · 站点原文乱码' : '') +
+      (res.node.mismatch ? ' · 正文与本书不符' : ''));
+    return;
   }
-  code = code || (lastErr && lastErr.errorCode);
-  const tip = FAIL_TIPS[String(code)] || (lastErr && lastErr.message) || '未知错误';
+
+  if (res.ok) {
+    await extractFromBg();
+    return;
+  }
+
+  // 浏览器全败，最后等一等直连那条路（它可能比浏览器稍慢）
+  const nd = await nodeSide;
+  if (nd) {
+    showArticle(nd);
+    sendStatus('已抽取 ' + nd.charCount + ' 字 · 直连兜底（浏览器网络层卡住了）' +
+      (nd.nextChapter ? ' · 已识别下一章' : '') +
+      (nd.mojibake ? ' · 站点原文乱码' : ''));
+    return;
+  }
+
+  const code = res.code || '';
+  const tip = FAIL_TIPS[code] || (res.lastErr && res.lastErr.message) || '未知错误';
   sendStatus('页面打不开：' + tip);
   // 断连 / 网络切换通常几秒内自愈，6 秒后再自动补一次（最多补两轮）
-  if (TRANSIENT_NET_CODES.has(String(code)) && round < 3) {
+  if (TRANSIENT_NET_CODES.has(code) && round < 2) {
     if (openUrlRetryTimer) clearTimeout(openUrlRetryTimer);
     openUrlRetryTimer = setTimeout(() => { openUrlRetryTimer = null; openUrl(url, round + 1); }, 6000);
   }
